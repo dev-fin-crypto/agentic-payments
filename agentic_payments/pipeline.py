@@ -133,6 +133,37 @@ class PipelineResult:
         }
 
 
+
+import os
+from pathlib import Path as _Path
+
+def _load_env_default(keys, fallback):
+    env_path = _Path(".env")
+    if env_path.exists():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("'").strip('"')
+            if k and k not in os.environ:
+                os.environ[k] = v
+    for k in keys:
+        val = os.environ.get(k, "").strip()
+        if val:
+            return val
+    return fallback
+
+_DEFAULT_TREASURY = _load_env_default(
+    ("TREASURY_ADDRESS", "PUBLIC_ADDRESS"),
+    "0x000000000000000000000000000000000000dEaD",
+)
+_DEFAULT_RELAYER = _load_env_default(
+    ("RELAYER_ADDRESS", "TREASURY_ADDRESS", "PUBLIC_ADDRESS"),
+    "0x000000000000000000000000000000000000bEEF",
+)
+
 def _quantize_usdc(value: Decimal) -> Decimal:
     return value.quantize(USDC_QUANT, rounding=ROUND_HALF_UP)
 
@@ -159,8 +190,8 @@ class PaymentIntentPipeline:
         guard_config: Optional[GuardConfig] = None,
         liquidity_engine: Optional[LiquidityPremiumEngine] = None,
         fee_rate: Decimal = DEFAULT_FEE_RATE,
-        treasury_address: str = "0x000000000000000000000000000000000000dEaD",
-        relayer_address: str = "0x000000000000000000000000000000000000bEEF",
+        treasury_address: str = _DEFAULT_TREASURY,
+        relayer_address: str = _DEFAULT_RELAYER,
     ) -> None:
         self.subscriptions = subscription_manager or SubscriptionManager()
         self.guard = guard_config or GuardConfig(
