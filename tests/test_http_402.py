@@ -57,7 +57,7 @@ def test_http_402_challenge_and_200_base_flow():
     assert resp_402.status_code == 402
     data_402 = resp_402.json()
     assert data_402["protocol"] == "x402-agentpay/1.0"
-    assert data_402["builder_code"] == "0xbc46z84t"
+    assert data_402["builder_code"] == "bc_jt46z84t"
     assert data_402["amounts"]["fee_025_usdc"] == "0.250000"
     assert data_402["amounts"]["recipient_usdc"] == "99.750000"
     assert data_402["amounts"]["liquidity_premium_usdc"] == "0.000000"
@@ -147,6 +147,7 @@ def test_http_429_community_vs_enterprise():
     assert overflow_comm.status_code == 429
     assert overflow_comm.json()["error_code"] == "RATE_LIMIT_EXCEEDED"
     assert "Retry-After" in overflow_comm.headers
+
 
 def test_http_guardrails_400_403():
     client, valid_recipient = _build_client(max_amount=Decimal("200.00"))

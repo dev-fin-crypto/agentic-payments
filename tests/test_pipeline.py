@@ -106,8 +106,8 @@ def test_pipeline_success_with_enterprise_and_liquidity_premium():
     assert res.liquidity_premium_usdc == Decimal("0.100000")  # 0.10% of 100
     assert res.total_charge_usdc == Decimal("100.100000")     # 99.75 + 0.25 + 0.10
     assert res.zero_latency_enabled is True
-    assert res.builder_code == "0xbc46z84t"
-    assert as_dict["metadata"]["builder_code"] == "0xbc46z84t"
+    assert res.builder_code == "bc_jt46z84t"
+    assert as_dict["metadata"]["builder_code"] == "bc_jt46z84t"
     assert as_dict["metadata"]["agent"] == "research-bot-v1"
 
 
@@ -204,7 +204,7 @@ def test_agent_pay_client_402_loop_compatibility():
     assert settled["http_status"] == 200
     assert settled["payment_settled"] is True
     assert settled["payload"]["protocol"] == "x402-agentpay/1.0"
-    assert settled["payload"]["builder_code"] == "0xbc46z84t"
+    assert settled["payload"]["builder_code"] == "bc_jt46z84t"
     assert settled["payload"]["amounts"]["fee_025_usdc"] == "0.050000"
     assert settled["payload"]["amounts"]["liquidity_premium_usdc"] == "0.020000"
     assert settled["payload"]["amounts"]["total_usdc"] == "20.020000"
