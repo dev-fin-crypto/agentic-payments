@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from agentic_payments.guard import GuardConfig
+from agentic_payments.onchain_verifier import OnchainPaymentVerifier
 from agentic_payments.pipeline import (
     DEFAULT_BUILDER_CODE,
     PaymentIntent,
@@ -249,6 +250,7 @@ def _build_default_pipeline() -> PaymentIntentPipeline:
 def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
     gateway_pipeline = pipeline or _build_default_pipeline()
     settled_intents: Dict[str, str] = {}
+    onchain_verifier = OnchainPaymentVerifier()
     metrics_tracker = MetricsTracker()
 
     app = FastAPI(title="Agentic Payments x402 Gateway", version="1.0.0")
@@ -341,7 +343,7 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
             }
             return JSONResponse(status_code=402, content=challenge)
 
-        # Second leg with X-Payment proof: validate proof format and settle through pipeline
+        # Second leg with X-Payment proof: validate format and optional on-chain receipt
         if x_payment is not None and not x_payment.startswith("x-payment:v1;"):
             metrics_tracker.record_request(400, tier_name=tier_name)
             return _error_response(
@@ -349,6 +351,20 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
                 error_code="INVALID_PAYMENT_PROOF",
                 message="Malformed X-Payment proof header.",
             )
+
+        if x_payment is not None and onchain_verifier.is_enabled():
+            verification = onchain_verifier.verify_usdc_payment_proof(
+                proof_header=x_payment,
+                expected_recipient=payload.recipient,
+                expected_amount_usdc=str(intent.amount_usdc),
+            )
+            if not verification.ok:
+                metrics_tracker.record_request(400, tier_name=tier_name)
+                return _error_response(
+                    status_code=400,
+                    error_code="INVALID_PAYMENT_PROOF",
+                    message=verification.reason,
+                )
 
         try:
             receipt_data = gateway_pipeline.process(intent)
