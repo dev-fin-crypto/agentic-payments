@@ -2,6 +2,7 @@
 # Distributed under the terms of the MIT License.
 
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -9,9 +10,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import sqlite3
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, AsyncIterator, Deque, Dict, List, Optional
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
@@ -28,6 +31,7 @@ from agentic_payments.pipeline import (
     _DEFAULT_RELAYER,
     _DEFAULT_TREASURY,
 )
+from agentic_payments.state_store import GatewayStateStore
 from agentic_payments.subscriptions import (
     SubscriptionManager,
     SubscriptionTier,
@@ -37,11 +41,14 @@ from agentic_payments.subscriptions import (
 
 logger = logging.getLogger("agentic_payments.http_app")
 
+DEFAULT_DB_PATH = "data/gateway_state.db"
+DEFAULT_BUILDER_METRICS_CODE = "bc_jt46z84t"
 DEFAULT_TREASURY_RECIPIENT = "0x5d0BB75312FDe8A27cde8cC2A699C4df875706B0"
 _ZERO_PLACEHOLDERS = {
     "0x000000000000000000000000000000000000dead",
     "0x000000000000000000000000000000000000beef",
 }
+_TX_HASH_RE = re.compile(r"0x[a-fA-F0-9]{64}")
 
 
 class IntentPayload(BaseModel):
@@ -133,6 +140,15 @@ class MetricsTracker:
         return snapshot
 
 
+def _extract_tx_hash(intent_id: str, payment_proof: str) -> str:
+    """Extract an on-chain tx hash from X-Payment proof or derive a deterministic key."""
+    match = _TX_HASH_RE.search(payment_proof)
+    if match:
+        return match.group(0).lower()
+    digest = hashlib.sha256(f"{intent_id}:{payment_proof}".encode("utf-8")).hexdigest()
+    return f"0x{digest}"
+
+
 def _format_proof(
     intent_id: str,
     challenge_or_receipt: Dict[str, Any],
@@ -179,6 +195,13 @@ def _ensure_dotenv_loaded() -> None:
         v = v.strip().strip("'").strip('"')
         if k and k not in os.environ:
             os.environ[k] = v
+
+
+def _resolve_db_path() -> str:
+    """Resolve the SQLite state database path from GATEWAY_DB_PATH."""
+    _ensure_dotenv_loaded()
+    raw_path = os.environ.get("GATEWAY_DB_PATH", DEFAULT_DB_PATH).strip()
+    return raw_path or DEFAULT_DB_PATH
 
 
 def _resolve_allowed_recipients() -> List[str]:
@@ -247,14 +270,47 @@ def _build_default_pipeline() -> PaymentIntentPipeline:
     )
 
 
-def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
+def create_app(
+    pipeline: Optional[PaymentIntentPipeline] = None,
+    state_store: Optional[GatewayStateStore] = None,
+) -> FastAPI:
+    """Create the FastAPI x402 gateway application with SQLite state persistence."""
     gateway_pipeline = pipeline or _build_default_pipeline()
     settled_intents: Dict[str, str] = {}
     onchain_verifier = OnchainPaymentVerifier()
     metrics_tracker = MetricsTracker()
+    store_holder: Dict[str, Optional[GatewayStateStore]] = {"store": state_store}
 
-    app = FastAPI(title="Agentic Payments x402 Gateway", version="1.0.0")
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        store = store_holder["store"]
+        if store is None:
+            db_path = _resolve_db_path()
+            store = GatewayStateStore(db_path=db_path)
+            store_holder["store"] = store
+        store.open_wal()
+        app.state.state_store = store
+        try:
+            yield
+        finally:
+            store.close()
+
+    app = FastAPI(
+        title="Agentic Payments x402 Gateway",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
     app.state.metrics_tracker = metrics_tracker
+    app.state.state_store = store_holder["store"]
+
+    def _get_store() -> GatewayStateStore:
+        store = getattr(app.state, "state_store", None) or store_holder["store"]
+        if store is None:
+            store = GatewayStateStore(db_path=_resolve_db_path())
+            store.open_wal()
+            store_holder["store"] = store
+            app.state.state_store = store
+        return store
 
     @app.post("/v1/intents/execute")
     async def execute_intent(
@@ -352,6 +408,26 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
                 message="Malformed X-Payment proof header.",
             )
 
+        store = _get_store()
+        tx_hash: Optional[str] = None
+        if x_payment is not None:
+            tx_hash = _extract_tx_hash(payload.intent_id, x_payment)
+            try:
+                is_new_tx = store.check_and_record_tx_hash(
+                    tx_hash=tx_hash,
+                    intent_id=payload.intent_id,
+                )
+            except sqlite3.IntegrityError:
+                is_new_tx = False
+            if not is_new_tx:
+                metrics_tracker.record_request(409, tier_name=tier_name)
+                return _error_response(
+                    status_code=409,
+                    error_code="DUPLICATE_TX_HASH",
+                    message="Transaction hash has already been processed.",
+                    details={"tx_hash": tx_hash, "intent_id": payload.intent_id},
+                )
+
         if x_payment is not None and onchain_verifier.is_enabled():
             verification = onchain_verifier.verify_usdc_payment_proof(
                 proof_header=x_payment,
@@ -359,6 +435,8 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
                 expected_amount_usdc=str(intent.amount_usdc),
             )
             if not verification.ok:
+                if tx_hash is not None:
+                    store.release_tx_hash(tx_hash)
                 metrics_tracker.record_request(400, tier_name=tier_name)
                 return _error_response(
                     status_code=400,
@@ -369,6 +447,8 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
         try:
             receipt_data = gateway_pipeline.process(intent)
         except PipelineError as exc:
+            if tx_hash is not None:
+                store.release_tx_hash(tx_hash)
             current_rps = metrics_tracker.record_request(exc.status_code, tier_name=tier_name)
             if exc.status_code == 429:
                 logger.warning(
@@ -390,13 +470,25 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
             )
 
         current_rps = metrics_tracker.record_request(200, tier_name=receipt_data.tier_name)
-        metrics_tracker.record_settlement(
+        snapshot = metrics_tracker.record_settlement(
             intent_id=payload.intent_id,
             tier_name=receipt_data.tier_name,
             total_usdc=receipt_data.total_charge_usdc,
             fee_025_usdc=receipt_data.protocol_fee_usdc,
             liquidity_premium_usdc=receipt_data.liquidity_premium_usdc,
             current_rps=current_rps,
+        )
+
+        store.record_settlement_metrics(
+            builder_code=DEFAULT_BUILDER_METRICS_CODE,
+            recipient=DEFAULT_TREASURY_RECIPIENT,
+            requests_total_delta=1,
+            gmv_usdc=Decimal(snapshot["gmv_usdc"]).quantize(USDC_QUANT),
+            fee_025_usdc=Decimal(snapshot["fee_025_usdc"]).quantize(USDC_QUANT),
+            liquidity_premium_usdc=Decimal(snapshot["liquidity_premium_usdc"]).quantize(USDC_QUANT),
+            tx_gmv_usdc=receipt_data.total_charge_usdc.quantize(USDC_QUANT),
+            tx_fee_025_usdc=receipt_data.protocol_fee_usdc.quantize(USDC_QUANT),
+            tx_liquidity_premium_usdc=receipt_data.liquidity_premium_usdc.quantize(USDC_QUANT),
         )
 
         receipt = receipt_data.to_402_challenge_or_receipt()
@@ -412,3 +504,6 @@ def create_app(pipeline: Optional[PaymentIntentPipeline] = None) -> FastAPI:
         )
 
     return app
+
+
+app = create_app()

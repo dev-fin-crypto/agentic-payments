@@ -20,7 +20,19 @@ docs/
 !.env.example
 node_modules
 
+# Local SQLite gateway state
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Local SQLite gateway state
+data/
+*.db
+*.db-wal
+*.db-shm

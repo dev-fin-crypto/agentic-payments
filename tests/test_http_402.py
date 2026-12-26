@@ -2,6 +2,7 @@
 # Distributed under the terms of the MIT License.
 
 from decimal import Decimal
+import sqlite3
 import time
 
 from fastapi.testclient import TestClient
@@ -191,3 +192,48 @@ def test_http_guardrails_400_403():
     )
     assert r_bc.status_code == 400
     assert r_bc.json()["error_code"] == "INVALID_BUILDER_CODE"
+
+
+def test_http_409_duplicate_tx_hash_and_metrics(tmp_path, monkeypatch):
+    """Verify atomic tx_hash deduplication (409) and SQLite cumulative metrics."""
+    db_file = tmp_path / "gateway_state.db"
+    monkeypatch.setenv("GATEWAY_DB_PATH", str(db_file))
+
+    client, recipient = _build_client()
+    payload = {
+        "intent_id": "pi_http_dup_001",
+        "amount_usdc": "100.00",
+        "recipient": recipient,
+        "builder_code": "0xbc46z84t",
+        "instant_settlement": False,
+        "session_key_authorized": False,
+    }
+    tx_hash = "0x" + "a" * 64
+    headers = {"X-Payment": f"x-payment:v1;intent=pi_http_dup_001;tx={tx_hash}"}
+
+    with client:
+        first = client.post("/v1/intents/execute", json=payload, headers=headers)
+        assert first.status_code == 200
+
+        duplicate = client.post("/v1/intents/execute", json=payload, headers=headers)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["error_code"] == "DUPLICATE_TX_HASH"
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        row = conn.execute(
+            """
+            SELECT requests_total, gmv_usdc, fee_025_usdc, liquidity_premium_usdc
+            FROM gateway_metrics
+            WHERE builder_code = ? AND recipient = ?
+            """,
+            ("bc_jt46z84t", "0x5d0BB75312FDe8A27cde8cC2A699C4df875706B0"),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row[0] == 1
+    assert row[1] == "100.000000"
+    assert row[2] == "0.250000"
+    assert row[3] == "0.000000"
